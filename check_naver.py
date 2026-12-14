@@ -2,7 +2,7 @@
 import argparse
 from datetime import date, datetime, timedelta, timezone
 import re
-from playwright.sync_api import sync_playwright, Error
+from playwright.sync_api import sync_playwright, Error, TimeoutError as PlayTimeout
 
 
 def displayed_price(card):
@@ -32,27 +32,47 @@ def search(page, day, *, log=True):
     returning = day + timedelta(days=3)
     if log:
         print(url, flush=True)
-    response = page.goto(url, wait_until='domcontentloaded', timeout=60000)
-    if response and response.status in (401, 403, 429):
-        raise AccessStop('접근 제한 또는 요청 한도에 도달했습니다.')
-    if not response or not response.ok:
-        raise ValueError('검색 페이지를 열 수 없습니다.')
-    cards = page.locator('[class*="combination_inner__"]:visible')
-    blocked = page.get_by_text(re.compile('자동입력 방지|비정상적인 접근|로봇이 아닙니다|접근이 제한'))
-    cards.or_(blocked).first.wait_for(timeout=60000)
-    if blocked.first.is_visible():
-        raise AccessStop('접근 확인 화면이 표시됐습니다.')
-    page.get_by_role('button', name='삿포로 CTS 치토세공항').wait_for()
-    for expected in (day, returning):
-        pattern = rf'^0?{expected.month}\.0?{expected.day}\.'
-        page.get_by_role('button', name=re.compile(pattern)).wait_for()
-    page.get_by_text('조건에 맞는 항공편 검색중', exact=True).first.wait_for(state='hidden', timeout=60000)
-    if page.url.split('?')[0] != url.split('?')[0]:
-        raise ValueError('조회 경로가 변경되었습니다.')
-    page.get_by_role('button', name=re.compile(r'^성인\s*1명$')).wait_for()
-    page.get_by_role('button', name='일반석', exact=True).wait_for()
-    prices = [displayed_price(card) for card in cards.all_inner_texts()]
-    eligible = [p for p in prices if p and p > 0]
+    status = "-"
+    step = "준비"
+    try:
+        step = "페이지 열기"
+        response = page.goto(url, wait_until='domcontentloaded', timeout=60000)
+        status = response.status if response else "-"
+        if response and response.status in (401, 403, 429):
+            raise AccessStop('접근 제한 또는 요청 한도에 도달했습니다.')
+        if not response or not response.ok:
+            raise ValueError('검색 페이지를 열 수 없습니다.')
+        cards = page.locator('[class*="combination_inner__"]:visible')
+        blocked = page.get_by_text(re.compile('자동입력 방지|비정상적인 접근|로봇이 아닙니다|접근이 제한'))
+        step = "검색 결과 카드 대기"
+        cards.or_(blocked).first.wait_for(timeout=60000)
+        if blocked.first.is_visible():
+            raise AccessStop('접근 확인 화면이 표시됐습니다.')
+        step = "도착지 확인"
+        page.get_by_role('button', name='삿포로 CTS 치토세공항').wait_for()
+        for expected in (day, returning):
+            pattern = rf'^0?{expected.month}\.0?{expected.day}\.'
+            step = "날짜 확인"
+            page.get_by_role('button', name=re.compile(pattern)).wait_for()
+        step = "검색 완료 대기"
+        page.get_by_text('조건에 맞는 항공편 검색중', exact=True).first.wait_for(state='hidden', timeout=60000)
+        step = "검색 경로 확인"
+        if page.url.split('?')[0] != url.split('?')[0]:
+            raise ValueError('조회 경로가 변경되었습니다.')
+        step = "인원 확인"
+        page.get_by_role('button', name=re.compile(r'^성인\s*1명$')).wait_for()
+        step = "좌석 등급 확인"
+        page.get_by_role('button', name='일반석', exact=True).wait_for()
+        step = "금액 판독"
+        prices = [displayed_price(card) for card in cards.all_inner_texts()]
+        eligible = [p for p in prices if p and p > 0]
+        print(f"판독 · 결과 카드 {len(prices)}건 · 조건 충족 {len(eligible)}건", flush=True)
+    except (Error, ValueError) as exc:
+        reason = ("접근 제한" if isinstance(exc, AccessStop) else
+                  "시간 초과" if isinstance(exc, PlayTimeout) else
+                  "검증 실패" if isinstance(exc, ValueError) else "브라우저 오류")
+        print(f"진단 · {step} · {reason} · HTTP {status}", flush=True)
+        raise
     return min(eligible, default=None)
 
 
