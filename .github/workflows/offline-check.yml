@@ -1,0 +1,152 @@
+name: Sapporo offline check
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        required: true
+        type: string
+run-name: offline-${{ inputs.tag }}
+permissions: {}
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: 브라우저 준비
+        run: |
+          python -m pip install 'playwright>=1.51,<2'
+          python -m playwright install --with-deps chromium
+      - name: 합성 화면 검사
+        run: |
+          python -u - <<'PYTHON'
+          """Check displayed direct round-trip fares. Run: python check_naver.py 2026-12-18"""
+          import argparse
+          from datetime import date, datetime, timedelta, timezone
+          import re
+          from playwright.sync_api import sync_playwright, Error, TimeoutError as PlayTimeout
+
+
+          def displayed_price(card):
+              if re.findall(r'\d\d:\d\d\s*(ICN|GMP|CTS)', card) not in (
+                  [origin, 'CTS', 'CTS', dest] for origin in ('ICN', 'GMP') for dest in ('ICN', 'GMP')
+              ):
+                  return None
+              if card.count('직항') != 2 or '경유' in card:
+                  return None
+              match = re.search(r'성인/모든 결제수단\s*왕복\s*([\d,]+)\s*원', card)
+              return int(match[1].replace(',', '')) if match else None
+
+
+          class AccessStop(ValueError):
+              pass
+
+
+          def search_url(day):
+              returning = day + timedelta(days=3)
+              url = (f'https://fixture.invalid/flights/international/SEL-CTS-{day:%Y%m%d}'
+                     f'/CTS-SEL-{returning:%Y%m%d}?adult=1&fareType=Y')
+              return url
+
+
+          def search(page, day, *, log=True):
+              url = search_url(day)
+              returning = day + timedelta(days=3)
+              if log:
+                  print(url, flush=True)
+              status = "-"
+              step = "준비"
+              try:
+                  step = "페이지 열기"
+                  response = page.goto(url, wait_until='domcontentloaded', timeout=2500)
+                  status = response.status if response else "-"
+                  if response and response.status in (401, 403, 429):
+                      raise AccessStop('접근 제한 또는 요청 한도에 도달했습니다.')
+                  if not response or not response.ok:
+                      raise ValueError('검색 페이지를 열 수 없습니다.')
+                  cards = page.locator('[class*="combination_inner__"]:visible')
+                  blocked = page.get_by_text(re.compile('자동입력 방지|비정상적인 접근|로봇이 아닙니다|접근이 제한'))
+                  step = "검색 결과 카드 대기"
+                  cards.or_(blocked).first.wait_for(timeout=2500)
+                  if blocked.first.is_visible():
+                      raise AccessStop('접근 확인 화면이 표시됐습니다.')
+                  step = "도착지 확인"
+                  page.get_by_role('button', name='삿포로 CTS 치토세공항').wait_for()
+                  for expected in (day, returning):
+                      pattern = rf'^0?{expected.month}\.0?{expected.day}\.'
+                      step = "날짜 확인"
+                      page.get_by_role('button', name=re.compile(pattern)).wait_for()
+                  step = "검색 완료 대기"
+                  page.get_by_text('조건에 맞는 항공편 검색중', exact=True).first.wait_for(state='hidden', timeout=2500)
+                  step = "검색 경로 확인"
+                  if page.url.split('?')[0] != url.split('?')[0]:
+                      raise ValueError('조회 경로가 변경되었습니다.')
+                  step = "인원 확인"
+                  page.get_by_role('button', name=re.compile(r'^성인\s*1명$')).wait_for()
+                  step = "좌석 등급 확인"
+                  page.get_by_role('button', name='일반석', exact=True).wait_for()
+                  step = "금액 판독"
+                  prices = [displayed_price(card) for card in cards.all_inner_texts()]
+                  eligible = [p for p in prices if p and p > 0]
+                  print(f"판독 · 결과 카드 {len(prices)}건 · 조건 충족 {len(eligible)}건", flush=True)
+              except (Error, ValueError) as exc:
+                  reason = ("접근 제한" if isinstance(exc, AccessStop) else
+                            "시간 초과" if isinstance(exc, PlayTimeout) else
+                            "검증 실패" if isinstance(exc, ValueError) else "브라우저 오류")
+                  print(f"진단 · {step} · {reason} · HTTP {status}", flush=True)
+                  raise
+              return min(eligible, default=None)
+
+
+
+          JS = "html=>{\nconst el=id=>document.getElementById(id),won=n=>n.toLocaleString('ko-KR')+'원', general='모든결제수단';\nconst label=k=>k===general?'모든 결제수단':k.replace('(이용실적충족시)',' (이용실적 충족 시)');\nconst fareRE=/성인\\s*\\/\\s*(모든\\s*결제수단|[가-힣a-zA-Z0-9 ·&+_-]{1,26}카드(?:\\s*\\([^()]{1,48}\\))?)\\s*왕복\\s*([\\d,]+)\\s*원/g;\nfunction parse(t){\n const fares=Array.from(t.matchAll(fareRE)), legs=Array.from(t.matchAll(/([01]\\d:[0-5]\\d|2[0-3]:[0-5]\\d)\\s*(ICN|GMP|CTS)/g));\n if(fares.length!==1||!/^(ICN|GMP)-CTS-CTS-(ICN|GMP)$/.test(legs.map(x=>x[2]).join('-'))||(t.match(/직항/g)||[]).length!==2||/경유|매진|예약\\s*불가/.test(t))return null;\n const amount=Number(fares[0][2].replaceAll(',','')),key=fares[0][1].replace(/\\s/g,'');\n if(!Number.isSafeInteger(amount)||amount<=0)return null;\n const airline=t.slice(0,legs[0].index).match(/파라타항공|진에어|제주항공|대한항공|아시아나항공|에어부산|에어서울|티웨이항공|이스타항공|에어로케이|에어프레미아/g);\n return {amount,key,air:airline?[...new Set(airline)].join('/'):'항공사 확인 필요',time:legs.map(x=>x[1]),ports:legs.map(x=>x[2])};\n}\nfunction scan(html){\n const d=new DOMParser().parseFromString(html,'text/html');\n d.querySelectorAll('script,style,template,noscript,iframe,svg,object,[hidden]').forEach(x=>x.remove());\n const clean=e=>e.textContent.replace(/\\s+/g,' ').trim();\n const text=clean(d.body);if(/자동입력 방지|비정상적인 접근|로봇이 아닙니다|접근이 제한/.test(text))throw Error('접근 확인 문구가 있어 검사를 중단했어.');\n const rows=[],walk=d.createTreeWalker(d.body,NodeFilter.SHOW_TEXT),seen=new Set();\n while(walk.nextNode()){\n  if(!walk.currentNode.data.includes('왕복'))continue;\n  let e=walk.currentNode.parentElement;\n  while(e&&e!==d.body&&!seen.has(e)){\n   seen.add(e);const t=clean(e);if(t.length>3500||Array.from(t.matchAll(fareRE)).length>1)break;\n   const r=parse(t);if(r){rows.push(r);break}e=e.parentElement;\n  }\n }\n return {rows,count:Array.from(text.matchAll(fareRE)).length}\n}\nfunction shift(day,n){const d=new Date(day+'T00:00:00Z');d.setUTCDate(d.getUTCDate()+n);return d.toISOString().slice(0,10)}\nfunction today(){return new Date(Date.now()+32400000).toISOString().slice(0,10)}\nfunction score(history,date,amount){\n const v=Array.from({length:7},(_,i)=>history[shift(date,-1-i)]).filter(n=>Number.isSafeInteger(n)&&n>0);\n if(v.length!==7)return '직전 7일 중 '+v.length+'일 기록';\n const sum=v.reduce((a,b)=>a+b,0);\n return (amount*700<=sum*85?'🔔 15% 이상 하락 · ':'')+'평균 '+won(Math.round(sum/7))+' 대비 '+((amount*7/sum-1)*100).toFixed(1)+'%';\n}\nfunction groups(rows){const map=new Map();for(const r of rows)if(!map.has(r.key)||map.get(r.key).amount>r.amount)map.set(r.key,r);return [...map.values()].sort((a,b)=>a.amount-b.amount)}\n;return groups(scan(html).rows).map(r=>[r.key,r.amount])}"
+          import os, importlib.metadata
+          day=date(2027,1,15)
+          buttons=''.join('<button>'+v+'</button>' for v in ['삿포로 CTS 치토세공항','1.15.금','1.18.월','성인 1명','일반석'])
+          def card(price,kind='모든 결제수단',css='combination_inner__demo'):
+              return f'<section class="{css}">가상항공 09:00 ICN 12:00 CTS 직항 16:00 CTS 19:00 ICN 직항 성인/{kind} <b>왕복</b> {price:,}원</section>'
+          normal=card(410000)
+          sale=card(350000,'예시카드(이용실적 충족시)')
+          cases=[
+           ('일반 운임',normal,410000,[410000]),
+           ('카드 전용',sale,None,[350000]),
+           ('일반과 카드',normal+sale,410000,[350000,410000]),
+           ('화면 구조 변경',card(410000,css='different'),'timeout',[410000]),
+           ('내용 없는 응답','<div>준비 중</div>','timeout',[]),
+           ('지연 표시',"<script>setTimeout(()=>document.body.insertAdjacentHTML('beforeend',"+repr(normal)+"),300)</script>",410000,[410000]),
+           ('접근 제한','접근이 제한되었습니다','stop',[]),
+           ('경유 제외',normal.replace('직항','경유'),None,[])]
+          with sync_playwright() as p:
+              browser=p.chromium.launch(headless=True)
+              print('환경',browser.version,importlib.metadata.version('playwright'))
+              for name,body,expected,want in cases:
+                  context=browser.new_context(locale='ko-KR',timezone_id='Asia/Seoul',service_workers='block',offline=True)
+                  page=context.new_page()
+                  page.set_default_timeout(3000)
+                  def intercept(route):
+                      if route.request.url==search_url(day):
+                          route.fulfill(status=200,content_type='text/html; charset=utf-8',body='<!doctype html><body>'+buttons+body+'</body>')
+                      else:
+                          route.abort()
+                  context.route('**/*',intercept)
+                  try:
+                      actual=search(page,day,log=False)
+                  except AccessStop:
+                      actual='stop'
+                  except PlayTimeout:
+                      actual='timeout'
+                  assert actual==expected,(name,actual,expected)
+                  if actual!='stop':
+                      parsed=page.evaluate(JS,page.content())
+                      assert [r[1] for r in parsed]==want,(name,parsed,want)
+                      if name=='일반과 카드':
+                          assert [r[0] for r in parsed]==['예시카드(이용실적충족시)','모든결제수단']
+                  print('통과',name)
+                  context.close()
+              browser.close()
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as report:
+              report.write('### 합성 화면 8종 통과\n기존 판독기는 카드 전용 운임을 누락하고, 카드 요소 이름이 바뀌면 시간 초과합니다. 빈 페이지도 같은 오류를 냅니다. 실제 실패 원인과 네이버 접근 가능 여부는 미확인입니다. 실시간 조회와 카카오 전송은 없었습니다.\n')
+          PYTHON
