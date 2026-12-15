@@ -1,0 +1,364 @@
+name: Sapporo graph check v4
+run-name: graph4-${{ inputs.tag }}
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: sapporo-graph-check
+  cancel-in-progress: false
+jobs:
+  graph:
+    if: github.ref == 'refs/heads/main' && github.event.repository.private == false && vars.SAPPORO_ON == 'false' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: 브라우저 준비
+        run: |
+          npm install --ignore-scripts --no-audit --no-fund playwright-core@1.56.1 robots-parser@3.0.1
+          google-chrome --version
+      - name: 메인 그래프 검사
+        run: |
+          cat > graph.cjs <<'JS'
+          const {chromium}=require('playwright-core'),robots=require('robots-parser');
+          const url='https://flight.naver.com/';
+          let stage='시작',browser,stop='',hits=0,blocked=0;
+          const log=s=>console.log('GRAPH | '+s);
+          const step=s=>{if(stop)throw Error();stage=s;log(s)};
+          const ensure=x=>{if(!x||stop)throw Error()};
+          function problem(reason){stop=reason;throw Error()}
+          function diagnostic(e){
+           const s=String(e?.message||'')+' '+String(e?.cause?.code||'');
+           if(/ENOTFOUND|EAI_AGAIN|ERR_NAME_NOT_RESOLVED/i.test(s))return 'DNS 주소 확인 실패';
+           if(/certificate|CERT_|TLS|SSL/i.test(s))return 'TLS 인증서 또는 보안 연결 오류';
+           if(/ECONNRESET|socket hang up|ERR_CONNECTION_RESET/i.test(s))return '연결 재설정';
+           if(/ECONNREFUSED|ERR_CONNECTION_REFUSED/i.test(s))return '연결 거부';
+           if(/ETIMEDOUT|timeout|timed out/i.test(s)||e?.name==='TimeoutError')return '시간 초과';
+           return '요청 처리 오류';
+          }
+          async function policy(request){
+           step('탐색 규칙 요청');
+           const start=Date.now();
+           let res;
+           try{res=await request.get(url+'robots.txt',{maxRedirects:0,timeout:35000,failOnStatusCode:false})}
+           catch(e){problem('탐색 규칙 '+diagnostic(e)+' · '+Math.round((Date.now()-start)/1000)+'초')}
+           const status=res.status();
+           log('탐색 규칙 HTTP '+status+' · '+Math.round((Date.now()-start)/1000)+'초');
+           if(status!==200){
+             const cause=status===429?'요청 한도':status===401||status===403?'접근 제한':status>=500?'서버 응답 오류':status>=300&&status<400?'리디렉션':'응답 오류';
+             problem('탐색 규칙 '+cause+' HTTP '+status);
+           }
+           step('탐색 규칙 문서 확인');
+           const txt=(await res.text()).replace(/^\uFEFF/,'');
+           if(/<html|<!doctype|captcha|비정상적인 접근/i.test(txt))problem('탐색 규칙 대신 웹페이지 또는 인증 화면 수신');
+           if(!/^\s*user-agent:\s*\*\s*(?:#.*)?$/im.test(txt))problem('공통 탐색 규칙 없음');
+           step('메인 허용 경로 확인');
+           const rules=robots(url+'robots.txt',txt);
+           for(const agent of ['SapporoFareWatch','Chrome']){
+             const allowed=rules.isAllowed(url,agent);
+             if(allowed!==true)problem(allowed===false?'메인 경로 불허':'메인 경로 판단 불가');
+           }
+           log('메인 경로 확인 완료');
+           return rules;
+          }
+          async function run(){
+           const day=new Date(Date.now()+32400000).toISOString().slice(0,10);
+           ensure(day<'2027-01-28');
+           step('브라우저 시작');
+           browser=await chromium.launch({channel:'chrome'});
+           const context=await browser.newContext({locale:'ko-KR',timezoneId:'Asia/Seoul',viewport:{width:1920,height:1440},serviceWorkers:'block'});
+           const rules=await policy(context.request);
+           const p=await context.newPage();
+           p.setDefaultTimeout(9000);
+           const halt=why=>{if(!stop){stop=why;void context.close().catch(()=>{})}};
+           await context.route('**/*',async route=>{
+            const r=route.request(),u=new URL(r.url());
+            if(++hits>450)halt('진단 요청 상한');
+            if(stop||r.isNavigationRequest()&&r.frame()===p.mainFrame()&&u.href!==url||
+              u.origin===new URL(url).origin&&['xhr','fetch','document'].includes(r.resourceType())&&['SapporoFareWatch','Chrome'].some(a=>rules.isAllowed(u.href,a)!==true)){
+              blocked++;return route.abort().catch(()=>{});
+            }
+            await route.continue().catch(()=>{});
+           });
+           context.on('response',r=>{if([401,403,429].includes(r.status())&&new URL(r.url()).hostname.endsWith('naver.com'))halt('접근 중지 HTTP '+r.status())});
+           step('네이버 항공권 메인');
+           const response=await p.goto(url,{waitUntil:'domcontentloaded',timeout:40000});
+           log('메인 HTTP '+(response?.status()||0));ensure(response?.ok()&&p.url()===url);
+           const button=name=>p.getByRole('button',{name});
+           const click=async l=>{ensure(!stop);await l.first().click()};
+           const text=async()=> (await p.locator('body').innerText()).replace(/\s/g,'');
+           const singleOrigin=/^인천\s*ICN\s*인천국제공항$/;
+           const singleDest=/^삿포로\s*CTS\s*(?:신)?치토세공항$/;
+           function inspect(input,origin){
+             const code=origin?'ICN':'CTS';
+             const city=origin?'인천':'삿포로';
+             const norm=s=>(s||'').replace(/\s/g,'');
+             const shown=e=>e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden';
+             const item=e=>norm(e.textContent||e.innerText||e.getAttribute('aria-label'));
+             const re=origin?/인천국제공항|인천공항/:/(?:신)?치토세공항/;
+             const exclude=/모든공항|GMP|OKD|원~|왕복|예약|최근검색|시간|→|출도착지|항공권검색/;
+             const allowed=s=>s.length<=55&&!exclude.test(s)&&s.includes(code)&&(re.test(s)||s===city+code||s===code+city);
+             let root=input.parentElement,scope;
+             for(let i=0;i<8&&root&&root!==document.body;i++,root=root.parentElement){
+               if(root.querySelector('[role="tablist"]')||/출도착지전환|요즘인기항공권|가는날오는날/.test(norm(root.innerText)))break;
+               if([...root.querySelectorAll('ul,[role=list],[role=listbox]')].some(shown)){scope=root;break}
+             }
+             const info={lists:0,buttons:0,codes:0,collapsed:0,action:'none',target:null};
+             if(!scope)return info;
+             const lists=[...scope.querySelectorAll('ul,[role=list],[role=listbox]')].filter(shown);
+             info.lists=lists.length;
+             const selector='button,[role=button],[role=option],li';
+             const entries=[...scope.querySelectorAll(selector)].filter(e=>shown(e)&&lists.some(l=>l.contains(e)));
+             const visibleText=lists.map(item).join(' ');
+             info.codes=visibleText.includes(code)?1:0;
+             info.buttons=entries.length;
+             const toggles=entries.filter(e=>e.getAttribute('aria-expanded')==='false'&&item(e.closest('ul,[role=list],[role=listbox]')).includes(city));
+             info.collapsed=toggles.length;
+             const good=entries.filter(e=>allowed(item(e))&&!e.querySelector('button,[role=option],[role=button]')&&!e.closest('a[href]'));
+             const target=good.length===1?good[0]:!good.length&&toggles.length===1?toggles[0]:null;
+             if(target){
+               info.action=good.length?'select':'expand';
+               info.target=target;
+             }
+             return info;
+           }
+           const counts=[0,0,0];
+           const tracked=r=>['fetch','xhr'].includes(r.resourceType())&&/(^|\.)naver\.com$/.test(new URL(r.url()).hostname);
+           p.on('response',r=>{if(tracked(r.request()))counts[r.status()>=400?1:0]++});
+           p.on('requestfailed',r=>{if(tracked(r))counts[2]++});
+           async function airport(origin){
+             const code=origin?'ICN':'CTS',name=origin?'인천':'삿포로';
+             const selected=button(origin?singleOrigin:singleDest);
+             const input=p.getByRole('textbox').or(p.getByPlaceholder(/국가.*도시.*공항명 검색/)).filter({visible:true}).first();
+             step(name+' 선택창 확인');
+             if(await selected.isVisible())return;
+             if(!await input.isVisible())await click(button(origin?/^(서울\s*ICN|출발지|출발$|인천\s*ICN)/:/^(도착지|도착$|삿포로\s*CTS)/));
+             await input.waitFor({timeout:15000});
+             for(const query of [code,name]){
+               step(name+(query===code?' 코드 검색':' 이름 검색'));
+               const before=counts.slice();
+               await input.fill('');
+               if(query===code)await input.pressSequentially(query,{delay:140});
+               else await input.fill(query);
+               const began=Date.now();
+               let expanded=false,info;
+               while(Date.now()-began<12000){
+                 await p.waitForTimeout(350);
+                 if(stop)throw Error();
+                 if(await selected.isVisible()&&!await input.isVisible())return;
+                 if(/자동입력방지|비정상적인접근|보안문자|접근이제한/.test(await text()))problem('접근 확인 화면');
+                 if(!await input.isVisible())problem(name+' 선택창 닫힘');
+                 if((await input.inputValue()).trim().toUpperCase()!==query)problem(name+' 검색어 입력 미반영');
+                 const handle=await input.evaluateHandle(inspect,origin);
+                 info=await handle.evaluate(({target,...counts})=>counts);
+                 const target=(await handle.getProperty('target')).asElement();
+                 await handle.dispose();
+                 if(!target||info.action==='none'||info.action==='expand'&&expanded)continue;
+                 if(info.action==='expand'){
+                   if(await target.getAttribute('aria-expanded')!=='false')continue;
+                   step(name+' 공항 목록 펼치기');
+                   await target.click({timeout:4000});expanded=true;continue;
+                 }
+                 if(!await target.isVisible())continue;
+                 const candidate=(await target.textContent()||'').replace(/\s/g,'');
+                 if(!candidate.includes(code)||/모든공항|OKD|GMP|원~|왕복/.test(candidate))continue;
+                 step(name+' 공항 후보 클릭');
+                 await target.click({timeout:6000});
+                 step(name+' 선택 결과 확인');
+                 await selected.waitFor({timeout:12000});
+                 log(code+' 단일 공항 확인 완료');return;
+               }
+               log('검색 중 네이버 비동기 응답 '+(counts[0]-before[0])+'건 · HTTP 오류 '+(counts[1]-before[1])+'건 · 연결 실패 '+(counts[2]-before[2])+'건');
+               log(code+' 후보 목록 '+info.lists+'개 · 항목 '+info.buttons+'개 · 코드 포함 '+info.codes+' · 접힘 '+info.collapsed+'개');
+             }
+             problem(name+' 단일 공항 검색 결과 미확인');
+           }
+           await airport(true);await airport(false);
+           step('직항 설정');
+           const direct=p.getByRole('checkbox',{name:/^직항만$/}).first();
+           await direct.waitFor({state:'attached'});
+           if(!await direct.isChecked())await direct.click();
+           ensure(await direct.isChecked());
+           step('가격그래프 열기');
+           const graphTab=p.getByText('가격그래프',{exact:true}).first();
+           if(!await graphTab.isVisible())await click(button(/^(가는\s*날|\d{1,2}\.\d{1,2}\.[일월화수목금토])$/));
+           await graphTab.click();
+           step('4일 일정 설정');
+           const spin=p.getByRole('spinbutton').first();
+           await spin.waitFor();
+           const n=Number(await spin.getAttribute('aria-valuenow'));
+           ensure(n>=1&&n<=15);
+           if(n!==4){
+             const controls=spin.locator('button');
+             ensure(await controls.count()===2);
+             for(let v=n;v!==4;){
+               const up=v<4;
+               await controls.nth(up?1:0).click();
+               v+=up?1:-1;
+               await p.locator('[role="spinbutton"][aria-valuenow="'+v+'"]').waitFor();
+             }
+           }
+           step('그래프 직항과 노선 확인');
+           const flag=p.getByRole('checkbox',{name:'직항',exact:true});
+           await flag.waitFor();
+           if(!await flag.isChecked())await flag.click();
+           ensure(await flag.isChecked());
+           step('그래프 가격 로딩');
+           await p.waitForFunction(()=>{
+             const s=document.body.innerText.replace(/\s/g,'').split('가격그래프').at(-1).split('항공권검색')[0];
+             return s.includes('인천ICN삿포로CTS')&&s.includes('4일일정')&&s.includes('성인1명,일반석')&&s.includes('만원')&&!s.includes('가져오는중');
+           },null,{timeout:25000});
+           const zero=p.getByText(/^0\s*원$/).first();
+           await zero.evaluate(el=>el.scrollIntoView({block:'center'}));
+           ensure(await button(singleOrigin).isVisible()&&await button(singleDest).isVisible()&&await flag.isChecked());
+           step('양방향 판독');
+           const result=await p.evaluate(async()=>{
+           const id='sp-graph-reader';
+           if(document.getElementById(id))return;
+           const box=document.createElement('div');box.id=id;
+           box.style.cssText='position:fixed;top:12px;left:10px;z-index:2147483647;width:322px;max-width:40vw';
+           const shadow=box.attachShadow({mode:'closed'});box.style.display='none';
+           shadow.innerHTML='<section style="background:#0e3049;color:white;font:14px/1.65 sans-serif;padding:18px;border-radius:16px;box-shadow:0 5px 30px #0004"><button style="float:right;color:white;background:none;border:1px solid #fff7;border-radius:6px;cursor:pointer">닫기</button><b>삿포로 · 그래프 검사 2</b><div style="color:#9beadd">참고가 전용 · 검사 결과는 이 창에서만 표시</div><pre style="font:inherit;color:white;background:none;white-space:pre-wrap;max-height:55vh;overflow:auto"></pre></section>';
+           document.body.append(box);
+           shadow.querySelector('button').onclick=()=>box.remove();
+           const say=s=>shadow.querySelector('pre').textContent=s;
+           const pause=n=>new Promise(r=>setTimeout(r,n));
+           const clean=s=>s.replace(/\s/g,'');
+           const text=()=>clean(document.body.innerText);
+           const readGraph=()=>text().split('가격그래프').at(-1).split('항공권검색')[0];
+           const rect=e=>e.getBoundingClientRect();
+           const visible=e=>rect(e).width>0&&rect(e).height>0&&getComputedStyle(e).visibility==='visible';
+           const monthDay=d=>d.toISOString().slice(5,10).replace('-','/');
+           function parse(s){
+            const dates=[...s.matchAll(/(20\d\d)\.(\d{1,2})\.(\d{1,2})\.?([일월화수목금토])~(20\d\d)\.(\d{1,2})\.(\d{1,2})\.?([일월화수목금토])/g)];
+            const prices=[...s.matchAll(/왕복([1-9]\d{0,2}(?:,\d{3})+|[1-9]\d{4,})원/g)];
+            if(dates.length!==1||prices.length!==1)return;
+            const m=dates[0],day=i=>new Date(Date.UTC(+m[i],+m[i+1]-1,+m[i+2]));
+            const a=day(1),b=day(5);
+            if(b-a!==259200000||[1,5].some(i=>day(i).getUTCMonth()+1!==+m[i+1]||'일월화수목금토'[day(i).getUTCDay()]!==m[i+3]))return;
+            if(a<Date.UTC(2026,11,1)||b>Date.UTC(2027,0,31))return;
+            return {key:a.getTime(),label:monthDay(a)+' → '+monthDay(b),price:+prices[0][1].replace(/,/g,'')};
+           }
+           const day=86400000,now=new Date(Date.now()+9*3600000);
+           const start=Math.max(Date.UTC(2026,11,1),Date.UTC(now.getUTCFullYear(),now.getUTCMonth(),now.getUTCDate()+1));
+           const end=Date.UTC(2027,0,28);
+           const dates=[];
+           for(let k=start;k<=end;k+=day)dates.push(k);
+           if(!dates.length)return say('추적 기간이 끝났어요.');
+           const initial=text();
+           const route=s=>s.includes('인천ICN')&&s.includes('삿포로CTS')?
+             (s.includes('삿포로CTS,OKD')?'인천 → 삿포로 모든 공항':'인천 → 삿포로 · 도착 범위 미검증'):'';
+           const label=route(initial);
+           const rows=new Map(),conflicts=new Set();
+           let pages=0, reason='';
+           const guard=()=>{
+            if(!box.isConnected)throw Error('중지');
+            if(document.hidden)throw Error('탭이 숨겨져 중단했어요.');
+            const s=text();
+            if(/비정상적인접근|자동입력방지|접근이제한|요청이너무많|보안문자/.test(s))throw Error('접근 확인 화면에서 중단했어요.');
+            if(!readGraph().includes('인천ICN삿포로CTS')||!label||route(s)!==label||!s.includes('4일일정')||!s.includes('가격그래프'))throw Error('인천 → 삿포로, 가격그래프 4일 일정을 확인하세요.');
+           };
+           function locate(){
+            guard();
+            const marker=[...document.body.querySelectorAll('*')].find(e=>!e.children.length&&clean(e.textContent)==='0원'&&visible(e));
+            if(!marker)throw Error('0원 눈금을 찾지 못했어요.');
+            let g=marker;
+            while(g&&!(rect(g).width>300&&rect(g).height>120&&clean(g.innerText||'').includes('만원')))g=g.parentElement;
+            if(!g||g===document.body)throw Error('그래프 영역을 구분할 수 없어요.');
+            const base=rect(marker),bounds=rect(g),y=base.top+base.height/2-8;
+            if(y<0||y>=innerHeight||bounds.right>innerWidth)throw Error('그래프 전체가 보이도록 스크롤해 주세요.');
+            return {g,y,left:Math.ceil(base.right+5),right:bounds.right-3};
+           }
+           function arrow(dir){
+            const {g,left,right,y}=locate();
+            let root=g;
+            for(let i=0;i<4&&root&&root!==document.body;i++,root=root.parentElement){
+             const matches=[...root.querySelectorAll('button,[role="button"]')].filter(e=>{
+              const r=rect(e),x=r.left+r.width/2,h=r.top+r.height/2;
+              const name=clean(e.getAttribute('aria-label')||e.title||e.textContent||'');
+              return visible(e)&&!e.disabled&&!e.closest('a,form button[type=submit]')&&e.getAttribute('aria-disabled')!=='true'&&
+               (dir>0?/^다음(날짜|기간|일정|보기)?$/:/^이전(날짜|기간|일정|보기)?$/).test(name)&&
+               Math.abs(x-(dir>0?right:left))<65&&h<y&&h>rect(g).top&&e.contains(document.elementFromPoint(x,h));
+             });
+             if(matches.length===1)return matches[0];
+             if(matches.length>1)return;
+            }
+           }
+           async function sweep(reverse){
+            const {g,y,left,right}=locate(),values=new Map(),bad=new Set();
+            const points=[];
+            for(let x=left;x<right;x+=7)points.push(x);
+            if(reverse)points.reverse();
+            let last;
+            for(const x of points){
+             guard();
+             const el=document.elementFromPoint(x,y);
+             if(!el||!g.contains(el)||el===box)continue;
+             for(const type of ['pointerover','mouseover','pointermove','mousemove']){
+              const EventClass=type.startsWith('pointer')?PointerEvent:MouseEvent;
+              el.dispatchEvent(new EventClass(type,{bubbles:true,clientX:x,clientY:y,pointerType:'mouse'}));
+             }
+             await pause(60);
+             const a=parse(readGraph());
+             if(!a||last===a.key+'-'+a.price)continue;
+             await pause(70);
+             const b=parse(readGraph());
+             if(!b||a.key!==b.key||a.price!==b.price)continue;
+             last=a.key+'-'+a.price;
+             if(values.has(a.key)&&values.get(a.key).price!==a.price)bad.add(a.key);
+             values.set(a.key,a);
+             say(label+'\n'+pages+'번째 화면 · '+(reverse?'역방향 대조':'정방향 검사')+' '+values.size+'개\n기존 일치 '+rows.size+' / '+dates.length+'개\n그래프 밖에 마우스를 두세요.');
+            }
+            for(const k of bad)values.delete(k);
+            return values;
+           }
+           async function scan(){
+            pages++;
+            const a=await sweep(false), b=await sweep(true);
+            const keys=[];
+            for(const [k,r] of a){
+             if(!b.has(k))continue;
+             if(r.price!==b.get(k).price||rows.has(k)&&rows.get(k).price!==r.price){
+              conflicts.add(k);rows.delete(k);continue;
+             }
+             keys.push(k);
+            }
+            if(keys.length<2)throw Error('양방향으로 일치한 일정이 2개 미만이라 중단했어요.');
+            for(const k of keys)if(k>=start&&!conflicts.has(k))rows.set(k,a.get(k));
+            return [Math.min(...keys),Math.max(...keys)];
+           }
+           try{
+            let range=await scan();
+            for(const dir of [-1,1]){
+             for(let i=0;i<4&&pages<7&&rows.size<dates.length;i++){
+              if(dir<0?range[0]<=start:range[1]>=end)break;
+              const button=arrow(dir);
+              if(!button){reason+=' '+(dir<0?'이전':'다음')+' 버튼 미확인.';break;}
+              const old=range;
+              button.click();
+              await pause(1100);
+              range=await scan();
+              if(dir<0?range[0]>=old[0]:range[1]<=old[1]){
+                reason+=' 날짜 이동 미확인.';break;
+              }
+             }
+            }
+           }catch(e){reason+=' '+(e instanceof Error&&e.name==='Error'?e.message:'화면 판독 중단');}
+           if(!box.isConnected)return;
+           return {count:rows.size,total:dates.length,pages,conflicts:conflicts.size,reason:reason.trim()};
+          });
+           ensure(!stop&&result);
+           log('일치 '+result.count+' / '+result.total+'개 · 검사 '+result.pages+'화면 · 충돌 '+result.conflicts+'개');
+           if(result.reason)log('판독 상태 · '+result.reason.replace(/[^가-힣0-9 ]/g,'').slice(0,100));
+           ensure(result.count>0&&result.total===result.count);
+           step('그래프 참고가 전 일정 판독 완료');
+          }
+          run().catch(e=>{log('중단 · '+(stop||stage+' · '+diagnostic(e)));process.exitCode=1}).finally(async()=>{
+           log('그래프 화면 요청 '+hits+'건 · 도구가 제한한 요청 '+blocked+'건');
+           if(browser)await browser.close();
+          });
+          JS
+          node graph.cjs
