@@ -20,7 +20,7 @@ jobs:
       vars.SAPPORO_ON != 'true' &&
       ((github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner)
       || vars.WATCH5_ON == 'true' && github.event_name == 'schedule')
-    runs-on: windows-2025
+    runs-on: ${{ vars.WATCH5_OS == 'macos-15' && 'macos-15' || 'windows-2025' }}
     timeout-minutes: 15
     defaults:
       run:
@@ -28,7 +28,7 @@ jobs:
     steps:
       - id: season
         run: |
-          if [[ $(date -u -d '+9 hours' +%Y%m%d) -lt 20270128 ]]; then
+          if [[ $(TZ=Asia/Seoul date +%Y%m%d) -lt 20270128 ]]; then
             echo 'active=true' >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
